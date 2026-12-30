@@ -573,7 +573,7 @@ class UpdateEngine:
             roots.add(storage)
         else:
             roots.update(install / name.split("/")[0] for name in (*paths.CRITICAL, *paths.OPTIONAL))
-            roots.update(install / name for name in ("backup", "cache", "external", paths.MIGRATION_RECORD))
+            roots.update(install / name for name in ("backup", "cache", "external", paths.PR_PATCHES, paths.MIGRATION_RECORD))
         return roots
 
     def _check_staging_path(self, path):

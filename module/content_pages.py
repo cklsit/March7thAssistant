@@ -50,6 +50,7 @@ PAGES = (
     )),
     Page("update", "更新", "setting", "FIF.UPDATE", "", (
         Group("source", "更新源"),
+        Group("pr_merge", "PR 融合更新"),
     )),
     Page("data", "数据与备份", "setting", "FIF.FOLDER", "", (
         Group("folder", "数据文件夹"),

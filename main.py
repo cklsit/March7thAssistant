@@ -216,6 +216,13 @@ def parse_args():
     from utils.data_migration import initialize
     initialize(override=args.data_dir, session=args.data_session)
 
+    # 打包发行版下按需挂载 PR 融合更新 Overlay（源码模式自动跳过；失败不阻断启动）
+    try:
+        from module.update.pr_overlay import install_pr_overlay
+        install_pr_overlay()
+    except Exception:
+        pass
+
     # AI 助手里已安装的 Skill 副本跟随小助手更新（仅打包版；不输出内容，不影响下面查询类命令的结果）
     from utils.agent_skill import sync_installed_skills
     if not paths.readonly_role() and not os.environ.get("MARCH7TH_DESKTOP_TWIN"):

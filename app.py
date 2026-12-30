@@ -183,6 +183,13 @@ if sys.platform == 'win32':
 from utils import data_migration
 data_migration.initialize(override=args.data_dir, session=args.data_session)
 
+# 打包发行版下按需挂载 PR 融合更新 Overlay（源码模式自动跳过；失败不阻断启动）
+try:
+    from module.update.pr_overlay import install_pr_overlay
+    install_pr_overlay()
+except Exception:
+    pass
+
 # 控制台已隐藏，崩溃信息写入 logs/crash.log，否则闪退时什么都留不下
 from utils.crash_log import enable_crash_log, record_crash
 enable_crash_log()

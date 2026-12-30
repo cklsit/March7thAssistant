@@ -10,6 +10,7 @@ USERDATA = "userdata"
 CONFIG = "config.yaml"
 MIGRATION_RECORD = "migration.json"
 RESTORE_RECORD = ".restore.json"
+PR_PATCHES = "pr_patches"
 RECOVERY_ENV = "M7A_DATA_RECOVERY_PENDING"
 COOKIES = "browser/cookies.enc"
 PROFILE = "3rdparty/WebBrowser/UserProfile"
@@ -382,6 +383,10 @@ def screenshots_dir():
 
 def cache_dir():
     return str(layout().storage / "cache")
+
+
+def pr_patches_dir():
+    return str(layout().storage / PR_PATCHES)
 
 
 def browser_install_dir():

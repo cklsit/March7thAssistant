@@ -390,6 +390,7 @@ SETTINGS = (
         secret_keys=('github_token',)),
     _global('mirrorchyanCdkCard', 'Mirror 酱 CDK', 'update', 'source', ('mirrorchyan_cdk',),
         secret_keys=('mirrorchyan_cdk',)),
+    _global('prMergeCard', 'PR 融合更新', 'update', 'pr_merge'),
     _global('languageCard', '界面语言 / 界面語言 / 表示言語 / 인터페이스 언어 / UI Language', 'appearance', 'appearance', ('ui_language',)),
     _global('telemetryCard', '匿名使用数据收集', 'advanced', 'privacy', ('telemetry_enable',)),
 )

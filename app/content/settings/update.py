@@ -4,6 +4,7 @@ from qfluentwidgets import MessageBox
 from app.common.icon import UiIcon
 from app.card.switchsettingcard1 import SwitchSettingCard1
 from app.card.pushsettingcard1 import PushSettingCardMirrorchyan, PushSettingCardStr
+from app.card.pr_merge_setting_card import PRMergeSettingCard
 from app.card.expandable_switch_setting_card import ExpandableComboBoxSettingCardUpdateSource
 from app.common.mascot import Mascot
 from app.components.mascot_dialog import add_mascot
@@ -92,6 +93,7 @@ def build(host):
         "mirrorchyan_cdk",
         parent=host.card_parent,
     )
+    host.prMergeCard = PRMergeSettingCard(parent=host.card_parent)
     host.checkUpdateCard.switchButton.checkedChanged.connect(confirm_updates)
     sections = host.finish("update", (
         ("updateSourceCard", ('checkUpdateCard', 'updateFullEnableCard', 'updateDownloadProxyCard', 'githubTokenCard')),
