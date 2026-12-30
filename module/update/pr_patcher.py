@@ -16,6 +16,7 @@ from typing import Callable, Literal
 from ruamel.yaml import YAML
 
 ConflictKind = Literal["base_conflict", "pr_conflict", "unsupported", "security", "syntax_error"]
+RiskKind = Literal["override_base", "override_pr", "delete_override"]
 TargetLayer = Literal["workspace", "overlay", "asset", "skip", "unsupported"]
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -126,6 +127,7 @@ class PRFileChange:
     base_blob_sha: str | None = None
     head_blob_sha: str | None = None
     head_text: str | None = None
+    raw_url: str = ""
     note: str = ""
 
 
@@ -137,6 +139,7 @@ class PRPatchBundle:
     base_ref: str
     files: tuple[PRFileChange, ...] = ()
     html_url: str = ""
+    head_repo: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,14 @@ class FileConflict:
     reason: str
     kind: ConflictKind
     pr_numbers: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class MergeRiskNotice:
+    filename: str
+    kind: RiskKind
+    pr_numbers: tuple[int, ...]
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -161,6 +172,7 @@ class MergePlanResult:
     ok: bool
     selected_prs: tuple[int, ...] = ()
     conflicts: list[FileConflict] = field(default_factory=list)
+    risks: list[MergeRiskNotice] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     skipped_files: list[str] = field(default_factory=list)
     actions: list[MergedFileAction] = field(default_factory=list)
@@ -168,6 +180,7 @@ class MergePlanResult:
 
 
 BaseReader = Callable[[str], bytes | None]
+HeadReader = Callable[[PRPatchBundle, PRFileChange], bytes | None]
 
 
 def compute_git_blob_sha1(data: bytes) -> str:
@@ -669,6 +682,7 @@ def _filter_bundle_files(
             base_blob_sha=change.base_blob_sha,
             head_blob_sha=change.head_blob_sha,
             head_text=change.head_text,
+            raw_url=change.raw_url,
             note=change.note,
         )
         active.append((normalized_change, primary_layer))
@@ -730,121 +744,33 @@ def _check_pair_commutativity(
     return conflicts
 
 
-def plan_pr_merge(
-    bundles: list[PRPatchBundle],
+def _resolve_head_bytes(
+    bundle: PRPatchBundle,
+    change: PRFileChange,
+    head_reader: HeadReader | None,
+) -> bytes | None:
+    if change.head_bytes is not None:
+        return change.head_bytes
+    if change.head_text is not None:
+        return change.head_text.encode("utf-8")
+    if head_reader is not None:
+        return head_reader(bundle, change)
+    return None
+
+
+def _finalize_plan(
+    ordered: list[PRPatchBundle],
+    final_state: dict[str, bytes | None],
+    renames: dict[str, str],
+    layer_by_file: dict[str, TargetLayer],
     base_reader: BaseReader,
-    *,
-    frozen: bool = False,
-    macos_bundle: bool = False,
+    conflicts: list[FileConflict],
+    risks: list[MergeRiskNotice],
+    warnings: list[str],
+    skipped_files: list[str],
+    touched_by_pr: dict[int, tuple[str, ...]],
 ) -> MergePlanResult:
-    """三阶段预检与融合规划器。
-
-    1. 校验每个选中的 PR 是否与当前 1.0 基准无冲突且符合安全/运行模式约束；
-    2. 对任意两个选中的 PR 进行交集文件双向顺序一致性冲突检测；
-    3. 按 PR 编号升序依次融合并执行 Python/JSON/YAML 后置语法校验。
-    """
-    ordered = sorted(bundles, key=lambda b: b.number)
     selected_prs = tuple(b.number for b in ordered)
-    if not ordered:
-        return MergePlanResult(ok=False, selected_prs=(), conflicts=[
-            FileConflict("", "未选择任何 PR", "base_conflict", ())
-        ])
-
-    conflicts: list[FileConflict] = []
-    warnings: list[str] = []
-    skipped_files: list[str] = []
-    active_by_pr: dict[int, list[PRFileChange]] = {}
-    layer_by_file: dict[str, TargetLayer] = {}
-    touched_by_pr: dict[int, tuple[str, ...]] = {}
-
-    # ── 阶段 1：单 PR vs 当前版本基准校验 ──
-    for bundle in ordered:
-        if not bundle.files:
-            warnings.append(f"PR #{bundle.number} 没有检测到文件变更。")
-        active, pr_conflicts, pr_skipped, pr_warnings = _filter_bundle_files(
-            bundle, frozen=frozen, macos_bundle=macos_bundle
-        )
-        conflicts.extend(pr_conflicts)
-        skipped_files.extend(pr_skipped)
-        warnings.extend(pr_warnings)
-
-        valid_changes: list[PRFileChange] = []
-        pr_state: dict[str, bytes | None] = {}
-        pr_touched: list[str] = []
-        for change, layer in active:
-            layer_by_file[change.filename] = layer
-            if change.previous_filename:
-                layer_by_file[change.previous_filename] = layer
-            ok, err = _apply_change_to_state(change, pr_state, base_reader)
-            if not ok:
-                conflicts.append(FileConflict(
-                    filename=change.filename,
-                    reason=f"PR #{bundle.number} 与当前版本冲突：{err}",
-                    kind="base_conflict",
-                    pr_numbers=(bundle.number,),
-                ))
-            else:
-                valid_changes.append(change)
-                pr_touched.append(change.filename)
-        active_by_pr[bundle.number] = valid_changes
-        touched_by_pr[bundle.number] = tuple(dict.fromkeys(pr_touched))
-
-    # 去重跳过文件并保留原顺序
-    skipped_files = list(dict.fromkeys(skipped_files))
-
-    # ── 阶段 2：多 PR 两两互不冲突检测 ──
-    if len(ordered) >= 2:
-        for i in range(len(ordered)):
-            for j in range(i + 1, len(ordered)):
-                num_a = ordered[i].number
-                num_b = ordered[j].number
-                pair_conflicts = _check_pair_commutativity(
-                    num_a,
-                    active_by_pr.get(num_a, []),
-                    num_b,
-                    active_by_pr.get(num_b, []),
-                    base_reader,
-                )
-                conflicts.extend(pair_conflicts)
-
-    if conflicts:
-        return MergePlanResult(
-            ok=False,
-            selected_prs=selected_prs,
-            conflicts=conflicts,
-            warnings=warnings,
-            skipped_files=skipped_files,
-            actions=[],
-            touched_by_pr=touched_by_pr,
-        )
-
-    # ── 阶段 3：全量序列融合与后置语法校验 ──
-    final_state: dict[str, bytes | None] = {}
-    renames: dict[str, str] = {}  # new_path -> old_path
-    for bundle in ordered:
-        for change in active_by_pr.get(bundle.number, []):
-            ok, err = _apply_change_to_state(change, final_state, base_reader)
-            if not ok:
-                conflicts.append(FileConflict(
-                    filename=change.filename,
-                    reason=f"融合 PR #{bundle.number} 时发生冲突：{err}",
-                    kind="pr_conflict",
-                    pr_numbers=selected_prs,
-                ))
-            elif change.status.lower() == "renamed" and change.previous_filename:
-                renames[change.filename] = change.previous_filename
-
-    if conflicts:
-        return MergePlanResult(
-            ok=False,
-            selected_prs=selected_prs,
-            conflicts=conflicts,
-            warnings=warnings,
-            skipped_files=skipped_files,
-            actions=[],
-            touched_by_pr=touched_by_pr,
-        )
-
     actions: list[MergedFileAction] = []
     for path in sorted(final_state):
         content = final_state[path]
@@ -897,8 +823,249 @@ def plan_pr_merge(
         ok=not conflicts,
         selected_prs=selected_prs,
         conflicts=conflicts,
+        risks=risks,
         warnings=warnings,
         skipped_files=skipped_files,
         actions=[] if conflicts else actions,
         touched_by_pr=touched_by_pr,
+    )
+
+
+def plan_pr_merge(
+    bundles: list[PRPatchBundle],
+    base_reader: BaseReader,
+    *,
+    frozen: bool = False,
+    macos_bundle: bool = False,
+    conflict_policy: Literal["prefer_pr", "strict"] = "prefer_pr",
+    head_reader: HeadReader | None = None,
+) -> MergePlanResult:
+    """PR 融合规划器。
+
+    - conflict_policy="prefer_pr"（默认）：保留安全/模式/语法校验，移除阻塞式冲突检测；
+      优先无损应用补丁，若与正式版或前序 PR 冲突，则拉取 PR 完整文件覆盖并记录 MergeRiskNotice。
+    - conflict_policy="strict"：严格三阶段冲突检测，任何基准或两两冲突都会阻塞融合。
+    """
+    ordered = sorted(bundles, key=lambda b: b.number)
+    selected_prs = tuple(b.number for b in ordered)
+    if not ordered:
+        return MergePlanResult(ok=False, selected_prs=(), conflicts=[
+            FileConflict("", "未选择任何 PR", "base_conflict", ())
+        ])
+
+    conflicts: list[FileConflict] = []
+    risks: list[MergeRiskNotice] = []
+    warnings: list[str] = []
+    skipped_files: list[str] = []
+    active_by_pr: dict[int, list[PRFileChange]] = {}
+    layer_by_file: dict[str, TargetLayer] = {}
+    touched_by_pr: dict[int, tuple[str, ...]] = {}
+
+    if conflict_policy == "prefer_pr":
+        final_state: dict[str, bytes | None] = {}
+        renames: dict[str, str] = {}
+        last_pr_by_file: dict[str, int] = {}
+
+        for bundle in ordered:
+            if not bundle.files:
+                warnings.append(f"PR #{bundle.number} 没有检测到文件变更。")
+            active, pr_conflicts, pr_skipped, pr_warnings = _filter_bundle_files(
+                bundle, frozen=frozen, macos_bundle=macos_bundle
+            )
+            conflicts.extend(pr_conflicts)
+            skipped_files.extend(pr_skipped)
+            warnings.extend(pr_warnings)
+
+            pr_touched: list[str] = []
+            for change, layer in active:
+                layer_by_file[change.filename] = layer
+                if change.previous_filename:
+                    layer_by_file[change.previous_filename] = layer
+                pr_touched.append(change.filename)
+
+                ok, err = _apply_change_to_state(change, final_state, base_reader)
+                if ok:
+                    if change.status.lower() == "renamed" and change.previous_filename:
+                        renames[change.filename] = change.previous_filename
+                        last_pr_by_file[change.previous_filename] = bundle.number
+                    last_pr_by_file[change.filename] = bundle.number
+                    continue
+
+                prev_pr = last_pr_by_file.get(change.filename)
+                if prev_pr is None and change.previous_filename:
+                    prev_pr = last_pr_by_file.get(change.previous_filename)
+
+                status = change.status.lower()
+                if status == "removed":
+                    final_state[change.filename] = None
+                    last_pr_by_file[change.filename] = bundle.number
+                    if prev_pr is not None and prev_pr != bundle.number:
+                        risks.append(MergeRiskNotice(
+                            filename=change.filename,
+                            kind="delete_override",
+                            pr_numbers=(prev_pr, bundle.number),
+                            reason=(
+                                f"PR #{prev_pr} 与 PR #{bundle.number} 同时涉及 {change.filename}，"
+                                f"已以 PR #{bundle.number} 为准删除该文件。"
+                            ),
+                        ))
+                    else:
+                        risks.append(MergeRiskNotice(
+                            filename=change.filename,
+                            kind="delete_override",
+                            pr_numbers=(bundle.number,),
+                            reason=(
+                                f"当前正式版中的 {change.filename} 与补丁存在差异，"
+                                f"已以 PR #{bundle.number} 为准强制删除该文件。"
+                            ),
+                        ))
+                    continue
+
+                head_bytes = _resolve_head_bytes(bundle, change, head_reader)
+                if head_bytes is None:
+                    conflicts.append(FileConflict(
+                        filename=change.filename,
+                        reason=f"PR #{bundle.number} 存在冲突且无法拉取完整文件以覆盖：{err}",
+                        kind="base_conflict" if prev_pr is None else "pr_conflict",
+                        pr_numbers=(bundle.number,) if prev_pr is None else (prev_pr, bundle.number),
+                    ))
+                    continue
+
+                if status == "renamed" and change.previous_filename:
+                    final_state[change.previous_filename] = None
+                    renames[change.filename] = change.previous_filename
+                    last_pr_by_file[change.previous_filename] = bundle.number
+
+                final_state[change.filename] = head_bytes
+                last_pr_by_file[change.filename] = bundle.number
+                if prev_pr is not None and prev_pr != bundle.number:
+                    risks.append(MergeRiskNotice(
+                        filename=change.filename,
+                        kind="override_pr",
+                        pr_numbers=(prev_pr, bundle.number),
+                        reason=(
+                            f"PR #{prev_pr} 与 PR #{bundle.number} 修改了同一文件的冲突区域，"
+                            f"已以 PR #{bundle.number} 的版本为准覆盖，PR #{prev_pr} 对该文件的改动可能不会保留。"
+                        ),
+                    ))
+                else:
+                    risks.append(MergeRiskNotice(
+                        filename=change.filename,
+                        kind="override_base",
+                        pr_numbers=(bundle.number,),
+                        reason=(
+                            f"与当前正式版存在差异，已以 PR #{bundle.number} 的完整文件版本为准覆盖"
+                            "（可能带入该文件自正式版以来的其他变更，存在兼容性风险）。"
+                        ),
+                    ))
+
+            touched_by_pr[bundle.number] = tuple(dict.fromkeys(pr_touched))
+
+        skipped_files = list(dict.fromkeys(skipped_files))
+        if conflicts:
+            return MergePlanResult(
+                ok=False,
+                selected_prs=selected_prs,
+                conflicts=conflicts,
+                risks=risks,
+                warnings=warnings,
+                skipped_files=skipped_files,
+                actions=[],
+                touched_by_pr=touched_by_pr,
+            )
+        return _finalize_plan(
+            ordered, final_state, renames, layer_by_file, base_reader,
+            conflicts, risks, warnings, skipped_files, touched_by_pr,
+        )
+
+    # ── strict 模式：三阶段严格冲突检测 ──
+    for bundle in ordered:
+        if not bundle.files:
+            warnings.append(f"PR #{bundle.number} 没有检测到文件变更。")
+        active, pr_conflicts, pr_skipped, pr_warnings = _filter_bundle_files(
+            bundle, frozen=frozen, macos_bundle=macos_bundle
+        )
+        conflicts.extend(pr_conflicts)
+        skipped_files.extend(pr_skipped)
+        warnings.extend(pr_warnings)
+
+        valid_changes: list[PRFileChange] = []
+        pr_state: dict[str, bytes | None] = {}
+        pr_touched: list[str] = []
+        for change, layer in active:
+            layer_by_file[change.filename] = layer
+            if change.previous_filename:
+                layer_by_file[change.previous_filename] = layer
+            ok, err = _apply_change_to_state(change, pr_state, base_reader)
+            if not ok:
+                conflicts.append(FileConflict(
+                    filename=change.filename,
+                    reason=f"PR #{bundle.number} 与当前版本冲突：{err}",
+                    kind="base_conflict",
+                    pr_numbers=(bundle.number,),
+                ))
+            else:
+                valid_changes.append(change)
+                pr_touched.append(change.filename)
+        active_by_pr[bundle.number] = valid_changes
+        touched_by_pr[bundle.number] = tuple(dict.fromkeys(pr_touched))
+
+    skipped_files = list(dict.fromkeys(skipped_files))
+
+    if len(ordered) >= 2:
+        for i in range(len(ordered)):
+            for j in range(i + 1, len(ordered)):
+                num_a = ordered[i].number
+                num_b = ordered[j].number
+                pair_conflicts = _check_pair_commutativity(
+                    num_a,
+                    active_by_pr.get(num_a, []),
+                    num_b,
+                    active_by_pr.get(num_b, []),
+                    base_reader,
+                )
+                conflicts.extend(pair_conflicts)
+
+    if conflicts:
+        return MergePlanResult(
+            ok=False,
+            selected_prs=selected_prs,
+            conflicts=conflicts,
+            risks=risks,
+            warnings=warnings,
+            skipped_files=skipped_files,
+            actions=[],
+            touched_by_pr=touched_by_pr,
+        )
+
+    final_state = {}
+    renames = {}
+    for bundle in ordered:
+        for change in active_by_pr.get(bundle.number, []):
+            ok, err = _apply_change_to_state(change, final_state, base_reader)
+            if not ok:
+                conflicts.append(FileConflict(
+                    filename=change.filename,
+                    reason=f"融合 PR #{bundle.number} 时发生冲突：{err}",
+                    kind="pr_conflict",
+                    pr_numbers=selected_prs,
+                ))
+            elif change.status.lower() == "renamed" and change.previous_filename:
+                renames[change.filename] = change.previous_filename
+
+    if conflicts:
+        return MergePlanResult(
+            ok=False,
+            selected_prs=selected_prs,
+            conflicts=conflicts,
+            risks=risks,
+            warnings=warnings,
+            skipped_files=skipped_files,
+            actions=[],
+            touched_by_pr=touched_by_pr,
+        )
+
+    return _finalize_plan(
+        ordered, final_state, renames, layer_by_file, base_reader,
+        conflicts, risks, warnings, skipped_files, touched_by_pr,
     )

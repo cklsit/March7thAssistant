@@ -250,3 +250,43 @@ class TestPROverlay:
             for name in list(sys.modules):
                 if name.startswith("module._pr_overlay_test_pkg"):
                     sys.modules.pop(name, None)
+
+    def test_is_pr_merged_version_states(self, tmp_path):
+        patches = tmp_path / "pr_patches"
+        patches.mkdir(parents=True)
+        assert not pr_overlay.is_pr_merged_version(patches_dir=patches, local_version="v1.0.0")
+
+        state_file = patches / "state.json"
+        state_file.write_text(json.dumps({
+            "active": True,
+            "mode": "overlay",
+            "base_version": "v1.0.0",
+            "prs": [{"number": 101}],
+        }), encoding="utf-8")
+        assert pr_overlay.is_pr_merged_version(patches_dir=patches, local_version="v1.0.0")
+        assert not pr_overlay.is_pr_merged_version(patches_dir=patches, local_version="v1.1.0")
+
+
+def test_fetch_pr_head_file_fork_and_blob_fallback(monkeypatch, tmp_path):
+    import base64
+
+    monkeypatch.setattr(pr_merge, "get_github_api_auth_headers", lambda: {})
+    monkeypatch.setattr(pr_merge, "get_update_download_requests_proxies", lambda: None)
+
+    def fake_get(url, **kwargs):
+        if "blobsha123" in url:
+            encoded = base64.b64encode(b"from_blob = True\n").decode("ascii")
+            return _FakeResp(status_code=200, json_data={"encoding": "base64", "content": encoded})
+        return _FakeResp(status_code=404)
+
+    client = GitHubPRClient(http=Mock(get=fake_get), cache_dir=tmp_path / "cache")
+    bundle = PRPatchBundle(
+        number=77, title="Fork PR", head_sha="deadbeef", base_ref="main",
+        head_repo="someone/March7thAssistant",
+    )
+    change = PRFileChange(
+        filename="module/x.py", status="modified",
+        raw_url="https://github.com/someone/March7thAssistant/raw/deadbeef/module/x.py",
+        head_blob_sha="blobsha123",
+    )
+    assert client.fetch_pr_head_file(bundle, change) == b"from_blob = True\n"

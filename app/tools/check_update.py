@@ -227,6 +227,37 @@ def checkUpdate(self, timeout: int = 5, flag: bool = False, silent: bool = False
 
     suppress_feedback = silent or (flag and not cfg.check_update)
 
+    from module.update.pr_overlay import get_active_pr_merge_state
+    active_pr = get_active_pr_merge_state()
+    if active_pr is not None:
+        main_window = self.window() if hasattr(self, "window") else self
+        if main_window is not None and hasattr(main_window, "setDetectedUpdateVersion"):
+            try:
+                main_window.setDetectedUpdateVersion(None)
+            except Exception:
+                pass
+        if suppress_feedback or flag:
+            log.info("当前为 PR 融合版本，已默认禁用启动更新检测")
+            return
+        pr_numbers = [
+            f"#{item.get('number')}" for item in (active_pr.get("prs") or [])
+            if isinstance(item, dict) and item.get("number")
+        ]
+        pr_summary = "、".join(pr_numbers[:5])
+        if len(pr_numbers) > 5:
+            pr_summary += tr(" 等")
+        show_update_notice(
+            NoticeEvent.DEGRADED.level,
+            tr("当前正运行 PR 融合版本（{prs}），为避免覆盖或产生冲突已默认禁用官方更新。如需升级正式版，请先在「设置 → 更新 → PR 融合更新」中还原原版。").format(
+                prs=pr_summary or tr("自定义 PR"),
+            ),
+            title=tr("当前版本已禁用常规更新"),
+            position=InfoBarPosition.TOP,
+            duration=6000,
+            parent=self,
+        )
+        return
+
     def open_update_window(
         assert_url: str,
         assert_name: str,

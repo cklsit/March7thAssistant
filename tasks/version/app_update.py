@@ -36,6 +36,11 @@ def start_minimized_to_tray() -> bool:
 
 def start():
     log.hr("开始更新三月七小助手", 0)
+    from module.update.pr_overlay import is_pr_merged_version
+    if is_pr_merged_version():
+        log.warning("当前为 PR 融合版本，已默认禁用自动更新。如需升级正式版，请先在「设置 → 更新 → PR 融合更新」中还原原版。")
+        log.hr("完成", 2)
+        return
     if not supports_in_app_update():
         log.warning(f"当前平台暂不支持自动更新，请前往官网 {OFFICIAL_DOWNLOAD_URL} 下载最新版本")
         log.hr("完成", 2)

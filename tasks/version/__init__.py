@@ -9,6 +9,10 @@ from module.update.version_check import check_for_update
 def start():
     if not cfg.check_update:
         return
+    from module.update.pr_overlay import is_pr_merged_version
+    if is_pr_merged_version():
+        log.info("当前为 PR 融合版本，已默认禁用更新检测")
+        return
     try:
         log.hr("开始检测更新", 0)
         info = check_for_update(

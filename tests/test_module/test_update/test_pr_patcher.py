@@ -151,9 +151,21 @@ class TestPlanPRMerge:
                 patch="@@ -1,3 +1,3 @@\n x = 1\n-y = 2\n+y = 20\n z = 3\n",
             ),),
         )
-        plan = plan_pr_merge([pr1, pr2], _mem_reader(base), frozen=False)
-        assert not plan.ok
-        assert any(c.kind == "pr_conflict" and set(c.pr_numbers) == {201, 202} for c in plan.conflicts)
+        # strict 模式阻断
+        strict_plan = plan_pr_merge([pr1, pr2], _mem_reader(base), frozen=False, conflict_policy="strict")
+        assert not strict_plan.ok
+        assert any(c.kind == "pr_conflict" and set(c.pr_numbers) == {201, 202} for c in strict_plan.conflicts)
+
+        # 默认 prefer_pr 模式：以编号较大的 PR 为准覆盖并标注风险
+        pr_plan = plan_pr_merge(
+            [pr1, pr2],
+            _mem_reader(base),
+            frozen=False,
+            head_reader=lambda b, ch: b"x = 1\ny = 20\nz = 3\n" if b.number == 202 else b"x = 1\ny = 10\nz = 3\n",
+        )
+        assert pr_plan.ok, pr_plan.conflicts
+        assert pr_plan.actions[0].content == b"x = 1\ny = 20\nz = 3\n"
+        assert any(r.kind == "override_pr" and r.pr_numbers == (201, 202) for r in pr_plan.risks)
 
     def test_detects_conflict_with_base_version(self):
         base = {"module/demo.py": b"val = 'local_changed'\n"}
@@ -168,9 +180,37 @@ class TestPlanPRMerge:
                 patch="@@ -1,1 +1,1 @@\n-val = 'original'\n+val = 'pr'\n",
             ),),
         )
-        plan = plan_pr_merge([pr], _mem_reader(base), frozen=False)
-        assert not plan.ok
-        assert any(c.kind == "base_conflict" and c.pr_numbers == (301,) for c in plan.conflicts)
+        strict_plan = plan_pr_merge([pr], _mem_reader(base), frozen=False, conflict_policy="strict")
+        assert not strict_plan.ok
+        assert any(c.kind == "base_conflict" and c.pr_numbers == (301,) for c in strict_plan.conflicts)
+
+        # 默认 prefer_pr 模式：拉取 PR 完整文件覆盖并标注 override_base 风险
+        prefer_plan = plan_pr_merge(
+            [pr],
+            _mem_reader(base),
+            frozen=False,
+            head_reader=lambda _b, _ch: b"val = 'pr'\n",
+        )
+        assert prefer_plan.ok, prefer_plan.conflicts
+        assert prefer_plan.actions[0].content == b"val = 'pr'\n"
+        assert any(r.kind == "override_base" and r.pr_numbers == (301,) for r in prefer_plan.risks)
+
+        # 删除冲突也以 PR 为准并标注 delete_override
+        pr_del = PRPatchBundle(
+            number=302,
+            title="Delete file",
+            head_sha="334",
+            base_ref="main",
+            files=(PRFileChange(
+                filename="module/demo.py",
+                status="removed",
+                patch="@@ -1,1 +0,0 @@\n-val = 'original'\n",
+            ),),
+        )
+        del_plan = plan_pr_merge([pr_del], _mem_reader(base), frozen=False)
+        assert del_plan.ok, del_plan.conflicts
+        assert del_plan.actions[0].action == "remove"
+        assert any(r.kind == "delete_override" and r.pr_numbers == (302,) for r in del_plan.risks)
 
     def test_binary_three_way_check_and_pair_conflict(self):
         orig = b"\x89PNG\r\n\x1a\nold"
@@ -207,19 +247,25 @@ class TestPlanPRMerge:
             ),),
         )
 
-        # 与本地基准不同 -> base_conflict
-        plan_mismatch = plan_pr_merge([pr_ok], _mem_reader({"assets/icon.png": b"drifted"}), frozen=True)
+        # strict 模式下：与本地基准不同 -> base_conflict
+        plan_mismatch = plan_pr_merge([pr_ok], _mem_reader({"assets/icon.png": b"drifted"}), frozen=True, conflict_policy="strict")
         assert not plan_mismatch.ok
         assert plan_mismatch.conflicts[0].kind == "base_conflict"
 
-        # 两个 PR 修改同一二进制文件且内容不同 -> pr_conflict
-        plan_pair = plan_pr_merge([pr_ok, pr_other], _mem_reader({"assets/icon.png": orig}), frozen=True)
+        # strict 模式下：两个 PR 修改同一二进制文件且内容不同 -> pr_conflict
+        plan_pair = plan_pr_merge([pr_ok, pr_other], _mem_reader({"assets/icon.png": orig}), frozen=True, conflict_policy="strict")
         assert not plan_pair.ok
         assert any(c.kind == "pr_conflict" for c in plan_pair.conflicts)
 
-        # 单个 PR 与基准一致 -> 通过
+        # 默认 prefer_pr 模式下：以 PR 为准覆盖并产生风险提示
+        plan_prefer_pair = plan_pr_merge([pr_ok, pr_other], _mem_reader({"assets/icon.png": b"drifted"}), frozen=True)
+        assert plan_prefer_pair.ok
+        assert plan_prefer_pair.actions[0].content == new2
+        assert len(plan_prefer_pair.risks) == 2
+
+        # 单个 PR 与基准一致 -> 通过且无风险
         plan_single = plan_pr_merge([pr_ok], _mem_reader({"assets/icon.png": orig}), frozen=True)
-        assert plan_single.ok
+        assert plan_single.ok and not plan_single.risks
 
     def test_validates_merged_python_json_yaml_syntax(self):
         base = {

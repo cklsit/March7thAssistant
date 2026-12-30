@@ -98,6 +98,26 @@ def build(host):
     sections = host.finish("update", (
         ("updateSourceCard", ('checkUpdateCard', 'updateFullEnableCard', 'updateDownloadProxyCard', 'githubTokenCard')),
     ))
+
+    def _sync_pr_update_guard():
+        from module.update.pr_overlay import is_pr_merged_version
+        merged = is_pr_merged_version()
+        card = host.checkUpdateCard
+        if merged:
+            card.switchButton.setEnabled(False)
+            card.contentLabel.setText(tr("当前为 PR 融合版本，已默认禁用更新检测；还原原版后自动恢复"))
+            card.contentLabel.show()
+            if host.window is not None and hasattr(host.window, "setDetectedUpdateVersion"):
+                try:
+                    host.window.setDetectedUpdateVersion(None)
+                except Exception:
+                    pass
+        else:
+            card.switchButton.setEnabled(True)
+            card.contentLabel.setText("")
+
+    _sync_pr_update_guard()
+    host.prMergeCard.stateChanged.connect(_sync_pr_update_guard)
     if not in_app_update:
         combo = host.updateSourceCard.comboBox
         combo.setEnabled(False)

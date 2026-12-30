@@ -81,6 +81,40 @@ def uninstall_pr_overlay() -> None:
     _remove_existing_finders()
 
 
+def get_active_pr_merge_state(
+    *,
+    patches_dir: str | Path | None = None,
+    local_version: str | None = None,
+) -> dict | None:
+    """读取当前有效的 PR 融合状态；未融合或软件版本已升级时返回 None。"""
+    root = Path(patches_dir) if patches_dir is not None else Path(paths.pr_patches_dir())
+    state_path = root / STATE_FILE_NAME
+    if not state_path.is_file():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or not state.get("active"):
+        return None
+    if not state.get("prs"):
+        return None
+    current_version = _read_local_version() if local_version is None else str(local_version).strip()
+    base_version = str(state.get("base_version") or "").strip()
+    if current_version and base_version and current_version != base_version:
+        return None
+    return state
+
+
+def is_pr_merged_version(
+    *,
+    patches_dir: str | Path | None = None,
+    local_version: str | None = None,
+) -> bool:
+    """当前运行的是否为 PR 融合版本。"""
+    return get_active_pr_merge_state(patches_dir=patches_dir, local_version=local_version) is not None
+
+
 def install_pr_overlay(
     *,
     force: bool = False,

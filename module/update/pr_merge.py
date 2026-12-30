@@ -89,6 +89,7 @@ class PRSummary:
     body: str = ""
     labels: tuple[str, ...] = ()
     base_sha: str = ""
+    head_repo: str = ""
 
 
 @dataclass(frozen=True)
@@ -267,6 +268,7 @@ class GitHubPRClient:
         self.cancel_check = cancel_check
         self._bundle_cache: dict[tuple[int, str], PRPatchBundle] = {}
         self._base_cache: dict[tuple[str, str], bytes | None] = {}
+        self._head_cache: dict[tuple[int, str, str], bytes | None] = {}
         self._pr_cache: dict[int, PRSummary] = {}
 
     def _check_cancelled(self) -> None:
@@ -358,6 +360,7 @@ class GitHubPRClient:
     @staticmethod
     def _parse_pr_summary(item: dict) -> PRSummary:
         head = item.get("head") if isinstance(item.get("head"), dict) else {}
+        head_repo_obj = head.get("repo") if isinstance(head.get("repo"), dict) else {}
         base = item.get("base") if isinstance(item.get("base"), dict) else {}
         user = item.get("user") if isinstance(item.get("user"), dict) else {}
         raw_labels = item.get("labels") if isinstance(item.get("labels"), list) else []
@@ -375,6 +378,7 @@ class GitHubPRClient:
             head_sha=str(head.get("sha") or ""),
             base_ref=str(base.get("ref") or "main"),
             base_sha=str(base.get("sha") or ""),
+            head_repo=str(head_repo_obj.get("full_name") or ""),
             html_url=str(item.get("html_url") or f"https://github.com/{GITHUB_REPO}/pull/{item['number']}"),
             body=str(item.get("body") or ""),
             labels=labels,
@@ -449,6 +453,7 @@ class GitHubPRClient:
             additions = int(item.get("additions") or 0)
             deletions = int(item.get("deletions") or 0)
             head_sha_blob = str(item.get("sha") or "") or None
+            raw_url = str(item.get("raw_url") or "")
             is_binary = (patch is None and _looks_binary_filename(filename))
             head_bytes: bytes | None = None
             head_text: str | None = None
@@ -505,6 +510,7 @@ class GitHubPRClient:
                 base_blob_sha=base_blob_sha,
                 head_blob_sha=head_sha_blob,
                 head_text=head_text,
+                raw_url=raw_url,
             ))
 
         bundle = PRPatchBundle(
@@ -514,10 +520,62 @@ class GitHubPRClient:
             base_ref=pr.base_ref,
             files=tuple(changes),
             html_url=pr.html_url,
+            head_repo=pr.head_repo,
         )
         if pr.head_sha:
             self._bundle_cache[cache_key] = bundle
         return bundle
+
+    def fetch_pr_head_file(self, bundle: PRPatchBundle, change: PRFileChange) -> bytes | None:
+        """拉取 PR head 分支中某文件的完整内容（兼容 Fork PR，支持 blob SHA 回退）。"""
+        if change.head_bytes is not None:
+            return change.head_bytes
+        if change.head_text is not None:
+            return change.head_text.encode("utf-8")
+
+        cache_key = (bundle.number, bundle.head_sha, change.filename)
+        if cache_key in self._head_cache:
+            return self._head_cache[cache_key]
+
+        proxies = get_update_download_requests_proxies()
+        candidate_urls: list[str] = []
+        if change.raw_url:
+            candidate_urls.append(change.raw_url)
+            if change.raw_url.startswith("https://"):
+                candidate_urls.append(f"https://github.kotori.top/{change.raw_url}")
+        if bundle.head_sha:
+            repo = bundle.head_repo or GITHUB_REPO
+            quoted_sha = quote(bundle.head_sha, safe="")
+            quoted_path = "/".join(quote(part, safe="") for part in change.filename.split("/"))
+            direct = f"https://raw.githubusercontent.com/{repo}/{quoted_sha}/{quoted_path}"
+            candidate_urls.append(direct)
+            candidate_urls.append(f"https://github.kotori.top/{direct}")
+
+        for url in dict.fromkeys(candidate_urls):
+            self._check_cancelled()
+            try:
+                resp = self.http.get(url, timeout=self.timeout, proxies=proxies)
+            except Exception as exc:
+                log.warning(f"拉取 PR head 文件失败: {url}: {type(exc).__name__}: {exc}")
+                continue
+            if resp.status_code == 200:
+                data = resp.content
+                self._head_cache[cache_key] = data
+                return data
+
+        # 回退到主仓库 git blob API（Fork 删除后 PR 对象仍保留在主仓库对象库）
+        if change.head_blob_sha:
+            try:
+                blob = self._request_api_json(f"/git/blobs/{quote(change.head_blob_sha, safe='')}")
+                if isinstance(blob, dict) and blob.get("encoding") == "base64" and isinstance(blob.get("content"), str):
+                    data = base64.b64decode(blob["content"])
+                    self._head_cache[cache_key] = data
+                    return data
+            except PRMergeError as exc:
+                log.warning(f"通过 blob API 读取 PR 文件失败: {change.filename}: {exc}")
+
+        self._head_cache[cache_key] = None
+        return None
 
     def fetch_base_file_at_ref(self, rel_path: str, ref: str) -> bytes | None:
         """读取指定版本 ref 下的原版文件内容（用于打包版获取 1.0 .py 源码基准，带本地缓存）。"""
@@ -664,14 +722,19 @@ class PRMergeManager:
         self,
         bundles: list[PRPatchBundle],
         client: GitHubPRClient | None = None,
+        *,
+        conflict_policy: str = "prefer_pr",
     ) -> MergePlanResult:
-        """在不改动任何本地文件的前提下预检单/多 PR 融合结果与冲突。"""
+        """在不改动任何本地文件的前提下生成融合计划（默认以 PR 为准并标注风险）。"""
         base_reader = self._build_base_reader(client=client)
+        head_reader = client.fetch_pr_head_file if client is not None else None
         return plan_pr_merge(
             bundles,
             base_reader,
             frozen=self.frozen,
             macos_bundle=self.macos_bundle,
+            conflict_policy=conflict_policy,
+            head_reader=head_reader,
         )
 
     def _find_locally_modified_files(self, state: PRMergeState) -> list[str]:
